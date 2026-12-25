@@ -128,22 +128,22 @@ test "lint config refuses a linked and a FIFO blood-lint.json without blocking" 
         checkout_test_put(mut disk, "$out/blood-lint.json", "{\"allow\":[]}")?
         provide { CheckoutTestFs } { let _ = CheckoutTestFs.symlink("$out/blood-lint.json", "$dir/blood-lint.json")? }
         let targets: Vec<str> = ["$dir/app.blood".clone()]
-        let linked_refused = try { let _ = lint_config(mut disk, targets.clone())?; false } catch {
+        let linked_refused = try { let _ = lint_config(mut disk, dir, targets.clone())?; false } catch {
             blood.drive_core.Corrupt { .. } => true,
         }
         assert linked_refused
         std.sys.Fs.remove("$dir/blood-lint.json")?
         provide { CheckoutTestFs } { let _ = CheckoutTestFs.mkfifo("$dir/blood-lint.json", 438)? }
-        let fifo_refused = try { let _ = lint_config(mut disk, targets.clone())?; false } catch {
+        let fifo_refused = try { let _ = lint_config(mut disk, dir, targets.clone())?; false } catch {
             blood.drive_core.Corrupt { .. } => true,
         }
         assert fifo_refused
         // Control: a regular blood-lint.json still parses, and an absent one returns empty config.
         std.sys.Fs.remove("$dir/blood-lint.json")?
-        let empty = lint_config(mut disk, targets.clone())?
+        let empty = lint_config(mut disk, dir, targets.clone())?
         assert empty.allowed.len() == 0
         checkout_test_put(mut disk, "$dir/blood-lint.json", "{\"allow\":[\"silent_catch\"]}")?
-        let parsed = lint_config(mut disk, targets)?
+        let parsed = lint_config(mut disk, dir, targets)?
         assert parsed.allowed.len() == 1
     }
 }

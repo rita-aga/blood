@@ -915,6 +915,7 @@ priv fn lint_k2_batch_wave2(
     let callees = move job.callees
     job.callees = []
     let LintWave2Input { id, name, key, full, path, vis, trust, def, open, checked, targets, def_hash } = move w2
+    let rules = cfg.for_path(path)
     let sig: Option<blood.Sig> = Option.None
     if contracts.get_view(id) is Option.Some(opt) {
         if opt is Option.Some(r) {
@@ -938,12 +939,12 @@ priv fn lint_k2_batch_wave2(
     let ctx = sites.context(name)
     let source = match ctx { Option.Some(c) => c.item_text.clone(), Option.None => "" }
     let span_mode: LintSpanMode = if checked is .Some { .Checked } else { .Unchecked }
-    let (expr_spans, source_prefix) = lint_subject_spans(ctx, path, source, cfg, span_mode)
+    let (expr_spans, source_prefix) = lint_subject_spans(ctx, path, source, rules, span_mode)
     let presentation: Option<blood.Presentation> = match ctx {
         Option.Some(c) => Option.Some(lint_k2_presentation(c, full, targets, def.slots.len(), entries, entry_at, mut names)),
         Option.None => Option<blood.Presentation>.None
     }
-    let fallback_slots: Vec<str> = if presentation is .None && blood.lint.cache_key_needs_domains(cfg, path) {
+    let fallback_slots: Vec<str> = if presentation is .None && blood.lint.cache_key_needs_domains(rules, path) {
         lint_k2_slot_names(targets.view_of(), def.slots.len(), entries, entry_at, mut names)
     } else { [] }
     let wired = wiring.get_cloned(id) ?? blood.lint.Wiring.Live
@@ -960,8 +961,8 @@ priv fn lint_k2_batch_wave2(
         env_trusted_ascii_preds,
         env_priv_read_rows,
     }
-    let (rcpt, domains) = blood.lint.lint_intrinsic_with_domains(subject, cfg, fallback_slots.view_of())
-    let may_emit_unwired = wired is blood.lint.Wiring.TestOnly && !blood.lint.LintConfig.is_allowed(cfg, blood.lint.RuleId.UnwiredExport)
+    let (rcpt, domains) = blood.lint.lint_intrinsic_with_domains(subject, rules, fallback_slots.view_of())
+    let may_emit_unwired = wired is blood.lint.Wiring.TestOnly && !blood.lint.LintConfig.is_allowed(rules, blood.lint.RuleId.UnwiredExport)
     let ctx_opt: Option<blood.diag.StoreSpanContext> = if rcpt.findings.len() != 0 || may_emit_unwired || domains.len() != 0 {
         match (move ctx, move subject.presentation) {
             (Option.Some(c), Option.Some(p)) => Option.Some(blood.diag.StoreSpanContext { pres: p, ..c }),
@@ -988,7 +989,8 @@ priv fn lint_k2_apply_one(
         let _ = domain_state.selected_ids.insert(m_id)
     }
     let before_findings = report.findings.len()
-    blood.lint.LintReceipt.apply(rcpt, key, vis, wired, cfg, mut report)
+    let rules = cfg.for_path(path)
+    blood.lint.LintReceipt.apply(rcpt, key, vis, wired, rules, mut report)
     for fi in before_findings..report.findings.len() {
         let rf = report.findings[fi]
         let Option.Some(fx) = blood.lint.LintFinding.fix(rf) else { continue }
@@ -1096,8 +1098,9 @@ priv fn lint_k2_stream_one(
     let dname = m.name
     let vis = m.vis
     let ctx_opt = m.ctx
+    let rules = cfg.for_path(m.path)
     let span_mode: LintSpanMode = if m.checked is .Some { .Checked } else { .Unchecked }
-    let (expr_spans, source_prefix) = lint_subject_spans(ctx_opt, m.path, m.source, cfg, span_mode)
+    let (expr_spans, source_prefix) = lint_subject_spans(ctx_opt, m.path, m.source, rules, span_mode)
     let test_body: Option<std.meta.Expr> = match m.def.kind {
         blood.DefKind.Test { body, .. } => Option.Some(body)
         _ => Option.None
@@ -1130,11 +1133,11 @@ priv fn lint_k2_stream_one(
         env_priv_read_rows,
     }
     if subject.path != "" {
-        if test_body is Option.Some(body) && blood.lint.test_needs_callee_checks(subject, body, cfg) {
+        if test_body is Option.Some(body) && blood.lint.test_needs_callee_checks(subject, body, rules) {
             let file = LintFileKey { path: subject.path.clone(), pkg: entry.name.pkg.clone() }
-            let mode = blood.lint.cache_key_helper_mode(cfg, file.path)
+            let mode = blood.lint.cache_key_helper_mode(rules, file.path)
             subject.callees = lint_k2_test_check_callees(mut cs, sites, entries, decls, mounted_std, file, mode, entry_at, decl_at, mut names, mut helper_facts, subject, body)?
-        } else if blood.lint.cache_key_needs_callees(cfg, subject.path, subject.def) {
+        } else if blood.lint.cache_key_needs_callees(rules, subject.path, subject.def) {
             let file = LintFileKey { path: subject.path.clone(), pkg: entry.name.pkg.clone() }
             let pairs = lint_k2_cache_key_call_pairs(subject.def, subject.checked, { index =>
                 lint_k2_env_lineage(subject.env, index)
@@ -1145,11 +1148,11 @@ priv fn lint_k2_stream_one(
             )?
         }
     }
-    let fallback_slots: Vec<str> = if subject.presentation is .None && blood.lint.cache_key_needs_domains(cfg, subject.path) {
+    let fallback_slots: Vec<str> = if subject.presentation is .None && blood.lint.cache_key_needs_domains(rules, subject.path) {
         lint_k2_def_slot_names(subject.def, entries, entry_at, mut names)
     } else { [] }
     let done_path = subject.path.clone()
-    let (rcpt, domains) = blood.lint.lint_intrinsic_with_domains(subject, cfg, fallback_slots.view_of())
+    let (rcpt, domains) = blood.lint.lint_intrinsic_with_domains(subject, rules, fallback_slots.view_of())
     .Some(LintBatchDone { id: m_id, name: dname, path: done_path, key, full, vis, wired, rcpt, ctx_opt, domains })
 }
 
@@ -1588,13 +1591,13 @@ priv fn lint_k2_symbol_finish_norm(members: [LintMember], raw: str, fmt: blood.d
 /// Pick the definitions the targets name, following V1's `resolve_lint_target` ladder: a
 /// manifest file is skipped, a `.blood` file, a directory (with or without its trailing `/`),
 /// then a verbatim package name (`qv2_target_package`), then verbatim symbols before normalized
-/// package names and normalized symbols. With no target, every non-external definition except `@derive` stubs.
-priv fn lint_k2_select(members: [LintMember], targets: Vec<str>, root: str, observed: Map<str, blood_core.ContentDigest>, program: blood.drive_core.PkgProgram, fmt: blood.diag.RenderFormat) -> Result<LintSel, blood.diag.Rendered> {
+/// package names and normalized symbols. With no target, every definition [[lint_skips]] keeps except `@derive` stubs.
+priv fn lint_k2_select(members: [LintMember], targets: Vec<str>, root: str, observed: Map<str, blood_core.ContentDigest>, program: blood.drive_core.PkgProgram, fmt: blood.diag.RenderFormat, exclude: Vec<str> = []) -> Result<LintSel, blood.diag.Rendered> {
     let seen = Set.new<str>()
     let wire_paths: Vec<str> = []
     if targets.len() == 0 {
         for m in members {
-            if !blood.drive_core.pkg_external_dir(m.path) { lint_k2_pick(m, mut seen) }
+            if !lint_skips(m.path, ".", exclude) { lint_k2_pick(m, mut seen) }
         }
         return .Ok(LintSel { names: seen, wire_paths, any_symbol: false })
     }
@@ -1659,7 +1662,7 @@ priv fn lint_k2_select(members: [LintMember], targets: Vec<str>, root: str, obse
                 lint_k2_pick(m, mut seen)
             } else if has_dirs && !rejected_paths.contains(m.path) {
                 for dir in seen_dirs.items_view() {
-                    if lint_in_target_dir(m.path, dir) {
+                    if lint_in_target_dir(m.path, dir, exclude) {
                         let _ = wanted_files.insert(m.path.clone())
                         lint_k2_pick(m, mut seen)
                         break

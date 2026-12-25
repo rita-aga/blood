@@ -58,7 +58,12 @@ priv enum LintWholeBranchCount { Include, Skip }
 priv fn lint_fix_relint_config(cfg: blood.lint.LintConfig) -> blood.lint.LintConfig {
     let relint_cfg = cfg.clone()
     for r in blood.lint.RuleId.wire_values() {
-        if r.is_whole_branch() { let _ = relint_cfg.allowed.insert(r) }
+        if r.is_whole_branch() {
+            let _ = relint_cfg.allowed.insert(r)
+            for i in 0..relint_cfg.packages.len() {
+                let _ = relint_cfg.packages[i].rules.allowed.insert(r)
+            }
+        }
     }
     relint_cfg
 }
@@ -449,7 +454,7 @@ pub fn dispatch_lint_v2(inv: CliInvocation, identity: blood.emit.BinaryIdentity,
     }
 }
 
-/// Load `blood-lint.json` from the manifest root above `targets` under `root`.
+/// Load the `blood-lint.json` files of the workspace above `targets` under `root`.
 /// A broken config is a stated refusal, one JSON document under `--json`. On a `System` disk the
 /// non-`.blood` directory-separator check uses `std.path.host_flavor()`, so POSIX literal `\`
 /// operands stay literal; a `Mem` disk keeps `PathFlavor.Windows` (backslash folding).
@@ -475,7 +480,7 @@ priv fn lint_load_config_in(mut disk: blood.drive_core.Disk, flavor: std.path.Pa
         }
     }
     cfg_paths.push("$root/_.blood")
-    try { Result<blood.lint.LintConfig, blood.diag.Rendered>.Ok(lint_config(mut disk, cfg_paths)?) } catch {
+    try { Result<blood.lint.LintConfig, blood.diag.Rendered>.Ok(lint_config(mut disk, root, cfg_paths)?) } catch {
         blood.drive_core.Corrupt { what, .. } => Result<blood.lint.LintConfig, blood.diag.Rendered>.Err(lint_k2_error("invalid_config", what, fmt))
     }
 }
@@ -730,11 +735,11 @@ priv fn exec_lint_v2_hooked(
     let resolved_targets: Option<LintTargetPaths> = match move scope_paths {
         .Some(wanted) => .Some(LintTargetPaths { paths: wanted, wire_paths: [] })
         .None => if targets.len() == 0 {
-            lint_k2_bare_local_targets(read.program, read.observed)
+            lint_k2_bare_local_targets(read.program, read.observed, cfg.exclude)
         } else {
             let target_res = match prog_override {
-                .Some(p) => lint_k2_target_paths(targets, root, read.observed, read.decls.view_of(), p, fmt)
-                .None => lint_k2_target_paths(targets, root, read.observed, read.decls.view_of(), read.program, fmt)
+                .Some(p) => lint_k2_target_paths(targets, root, read.observed, read.decls.view_of(), p, fmt, cfg.exclude)
+                .None => lint_k2_target_paths(targets, root, read.observed, read.decls.view_of(), read.program, fmt, cfg.exclude)
             }
             match target_res {
                 LintTargets.Paths(v) => Option.Some(v)
@@ -777,8 +782,8 @@ priv fn exec_lint_v2_hooked(
             } else {
                 let stubs = lint_k2_select_stubs(nodes.view_of(), read.entries.view_of())
                 let sel_res = match prog_override {
-                    .Some(p) => lint_k2_select(stubs.view_of(), targets, root, read.observed, p, fmt)
-                    .None => lint_k2_select(stubs.view_of(), targets, root, read.observed, read.program, fmt)
+                    .Some(p) => lint_k2_select(stubs.view_of(), targets, root, read.observed, p, fmt, cfg.exclude)
+                    .None => lint_k2_select(stubs.view_of(), targets, root, read.observed, read.program, fmt, cfg.exclude)
                 }
                 let sel = match sel_res {
                     Result.Ok(value) => value

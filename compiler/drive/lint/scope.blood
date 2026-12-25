@@ -248,36 +248,36 @@ priv fn lint_k2_collect_unlisted_ws_manifests(
     }
 }
 
-/// Whether `path` sits inside directory target `dir`, skipping fetched external packages under
-/// `.blood/pkgs/` unless `dir` itself points into `.blood/pkgs`.
-priv fn lint_in_target_dir(path: str, dir: str) -> bool {
-    lint_in_dir(path, dir) && (blood.drive_core.pkg_external_dir(dir) || !blood.drive_core.pkg_external_dir(path))
+/// Whether `path` sits inside directory target `dir` and [[lint_skips]] does not pass it over.
+priv fn lint_in_target_dir(path: str, dir: str, exclude: Vec<str> = []) -> bool {
+    lint_in_dir(path, dir) && !lint_skips(path, dir, exclude)
 }
 
-/// For bare `blood lint` (no explicit targets), return `.Some` restricted to non-external files
-/// whenever the prepared checkout contains any fetched `.blood/pkgs/` file (including when zero
-/// local files remain, so bare lint reports nothing). Returns `.None` when no `.blood/pkgs/`
-/// file is present so the unscoped path stays unchanged. Reads only `program.files` and
+/// For bare `blood lint` (no explicit targets), return `.Some` restricted to the files
+/// [[lint_skips]] keeps whenever the prepared checkout contains one it skips (including when zero
+/// files remain, so bare lint reports nothing). Returns `.None` when it skips nothing so the
+/// unscoped path stays unchanged. Reads only `program.files` and
 /// `observed`, never `read.decls`, which contains mounted `std/` entries when a sysroot is
 /// mounted. `wire_paths` stays empty because `lint_k2_graph_and_wiring` filters directly by
 /// `target_paths`, keeping `dead.paths` unexpanded.
 priv fn lint_k2_bare_local_targets(
     program: blood.drive_core.PkgProgram,
     observed: Map<str, blood_core.ContentDigest>,
+    exclude: Vec<str> = [],
 ) -> Option<LintTargetPaths> {
     // Probe before allocating so local-only checkouts avoid cloning every path into a `Set`.
-    let has_external = (for f in program.files.view_of() {
-        if blood.drive_core.pkg_external_dir(f.path) { break true }
+    let has_skipped = (for f in program.files.view_of() {
+        if lint_skips(f.path, ".", exclude) { break true }
     } else { false }) || (for fp in observed.keys_view() {
-        if blood.drive_core.pkg_external_dir(fp) { break true }
+        if lint_skips(fp, ".", exclude) { break true }
     } else { false })
-    if !has_external { return .None }
+    if !has_skipped { return .None }
     let paths = Set.new<str>()
     for f in program.files.view_of() {
-        if f.path != "" && !blood.drive_core.pkg_external_dir(f.path) { let _ = paths.insert(f.path.clone()) }
+        if lint_in_target_dir(f.path, ".", exclude) { let _ = paths.insert(f.path.clone()) }
     }
     for fp in observed.keys_view() {
-        if fp != "" && !blood.drive_core.pkg_external_dir(fp) { let _ = paths.insert(fp.clone()) }
+        if lint_in_target_dir(fp, ".", exclude) { let _ = paths.insert(fp.clone()) }
     }
     .Some(LintTargetPaths { paths, wire_paths: [] })
 }
@@ -440,6 +440,7 @@ priv fn lint_k2_target_paths(
     decls: [V2Decl],
     program: blood.drive_core.PkgProgram,
     fmt: blood.diag.RenderFormat,
+    exclude: Vec<str> = [],
 ) -> LintTargets {
     let paths = Set.new<str>()
     let seen_dirs = Set.new<str>()
@@ -454,7 +455,7 @@ priv fn lint_k2_target_paths(
             .Dir(dir) => {
                 if seen_dirs.insert(dir.clone()) {
                     for fp in observed.keys_view() {
-                        if lint_in_target_dir(fp, dir) { let _ = paths.insert(fp.clone()) }
+                        if lint_in_target_dir(fp, dir, exclude) { let _ = paths.insert(fp.clone()) }
                     }
                 }
                 wire_paths.push(dir)
@@ -502,7 +503,7 @@ priv fn lint_k2_scope_paths(
     cfg: blood.lint.LintConfig,
     fmt: blood.diag.RenderFormat,
 ) -> LintScope {
-    let LintTargetPaths { paths, .. } = match lint_k2_target_paths(targets, root, observed, decls, program, fmt) {
+    let LintTargetPaths { paths, .. } = match lint_k2_target_paths(targets, root, observed, decls, program, fmt, cfg.exclude) {
         LintTargets.Paths(v) => v
         LintTargets.Full => return LintScope.Full
         LintTargets.Missing(err) => return LintScope.Missing(err)
@@ -510,7 +511,7 @@ priv fn lint_k2_scope_paths(
     if paths.len() == 0 || blood.lint.LintConfig.is_allowed(cfg, blood.lint.RuleId.UnwiredExport) {
         return LintScope.Paths(paths)
     }
-    let probe = lint_k2_wiring_probe(paths)
+    let probe: Vec<blood.lint.UnwiredRow> = [blood.lint.UnwiredRow { binding: p.clone(), file: p.clone(), test_only: true } for p in paths.items_view() if !blood.lint.LintConfig.is_allowed(cfg.for_path(p), .UnwiredExport)]
     // Fast path: `wiring_index` unconditionally skips `pkg/`, `docs/`, `std/`, `seed/`, `libs/`,
     // and test files without scanning workspace declarations.
     if blood.lint.wiring_index(probe, []).len() == 0 {

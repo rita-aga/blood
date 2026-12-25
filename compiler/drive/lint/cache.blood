@@ -48,7 +48,8 @@ priv fn lint_open_owner(
     }
 }
 
-/// The lint config as key bytes: allowed rule codes and affine names, each sorted.
+/// The lint config as key bytes: allowed rule codes and affine names, each sorted, then the
+/// excluded paths and each package's own rules.
 fn lint_cache_config(cfg: blood.lint.LintConfig, mut out: Vec<u8>) {
     let codes: Vec<str> = [blood.lint.RuleId.code(r) for r in cfg.allowed.items_view()]
     codes.sort()
@@ -58,6 +59,12 @@ fn lint_cache_config(cfg: blood.lint.LintConfig, mut out: Vec<u8>) {
     bind.Pack.pack(affine, mut out.items)
     bind.Pack.pack(cfg.lexicon, mut out.items)
     bind.Pack.pack(cfg.cache_keys, mut out.items)
+    bind.Pack.pack(cfg.exclude, mut out.items)
+    bind.Pack.pack(cfg.packages.len(), mut out.items)
+    for p in cfg.packages {
+        bind.Pack.pack(p.dir, mut out.items)
+        lint_cache_config(p.rules, mut out)
+    }
 }
 
 /// The output format as key bytes: the same report renders differently in each.

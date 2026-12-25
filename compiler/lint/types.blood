@@ -272,17 +272,36 @@ pub fn LintFinding.to_diagnostic(f: LintFinding, move span: Option<ws.FileSpan>)
 
 /// What a project turns off or opts into: whole rules (`allowed`), declarations of plain bits kept
 /// unmarked on purpose (`affine`: a cursor, a reader, a generator, where a second use should be a
-/// question), `lexicon` naming rules, and `cache_keys` (a compiler-repo opt-in scoped to non-test
+/// question), `lexicon` naming rules, `cache_keys` (a compiler-repo opt-in scoped to non-test
 /// `compiler/` and `pkg/core/` with four owner files (`pkg/core/{identity,cache}.blood`,
 /// `compiler/ir/hash.blood`, `compiler/store_v2/wal.blood`) chosen from the canonical owners in
-/// `docs/invariants.md`, not a general user-app preset).
+/// `docs/invariants.md`, not a general user-app preset), `exclude` (checkout paths a sweep of the
+/// directory above them skips), and `packages` (the rules of each package that adds its own).
 pub struct LintConfig {
     pub allowed: Set<RuleId> = Set.new<RuleId>()
     pub affine: Set<str> = Set.new<str>()
     pub lexicon: bool = false
     pub cache_keys: bool = false
+    pub exclude: Vec<str> = []
+    pub packages: Vec<LintPackageConfig> = []
 }
+
+/// The rules for every file under the package directory `dir`, the workspace root's included.
+pub struct LintPackageConfig { pub dir: str, pub rules: LintConfig }
 pub fn LintConfig.empty() -> LintConfig { LintConfig {} }
+
+/// The rules `path` is linted under: the innermost configured package's that holds it, else `cfg`.
+pub fn LintConfig.for_path(cfg: LintConfig, path: str) -> view LintConfig from { cfg } {
+    let best: Option<u64> = .None
+    for i in 0..cfg.packages.len() {
+        let dir = cfg.packages[i].dir
+        if !blood.pkg_root_holds(dir, path) { continue }
+        if best is .Some(b) && cfg.packages[b].dir.len() >= dir.len() { continue }
+        best = .Some(i)
+    }
+    if best is .Some(b) { cfg.packages[b].rules } else { cfg }
+}
+
 @inline
 pub fn LintConfig.is_allowed(cfg: LintConfig, rule: RuleId) -> bool { cfg.allowed.len() != 0 && cfg.allowed.contains(rule) }
 
