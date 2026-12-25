@@ -40,6 +40,34 @@ pub enum Arrival<A> {
     Edge { from: StateId, act: A },
 }
 
+/// A key of `Space.seen` beside its hash. Hashing a state reads all of it, so a walk does it once per
+/// transition, and every probe and insert after that reuses the answer.
+@derive(Copy)
+priv struct StateKey<S> {
+    priv hash: u64,
+    priv state: S,
+}
+
+impl<S: std.Eq> std.Eq for StateKey<S> {
+    fn eq(a: StateKey<S>, b: StateKey<S>) -> bool { a.hash == b.hash && a.state == b.state }
+}
+
+impl<S> std.Hash for StateKey<S> {
+    fn hash(k: StateKey<S>) -> u64 { k.hash }
+}
+
+/// `state` as an index key.
+priv fn state_key<S: std.Hash>(move state: S) -> StateKey<S> {
+    let hash: u64 = std.Hash.hash(state)
+    StateKey { hash, state }
+}
+
+/// The id `seen` holds for `state`, if any.
+priv fn seen_id<S: std.Eq + std.Hash>(seen: std.Map<StateKey<S>, StateId>, state: S) -> Option<StateId> {
+    let at: u64 = seen.find(std.Hash.hash(state), { k => k.state == state }) ?? return .None
+    .Some(seen.values_view()[at])
+}
+
 /// One transition explored during a walk, from an expanded representative `from` along `act` to
 /// the interned representative `to` (`states.at(to)`).
 @derive(Copy)
@@ -61,7 +89,7 @@ pub struct Space<S, A, C> {
     priv states: std.arena.Arena<StateId, S>,
     priv arrivals: std.arena.Arena<StateId, Arrival<A>>,
     priv depth: std.arena.Arena<StateId, u32>,
-    priv seen: std.Map<S, StateId>,
+    priv seen: std.Map<StateKey<S>, StateId>,
     priv queue: Vec<StateId>,
     priv generated: u64,
     priv deepest: u32,
@@ -97,7 +125,7 @@ priv fn Space.new<S, A, C>(slots: u64, move mode: C) -> Space<S, A, C> {
         states: std.arena.Arena.with_capacity<StateId, S>(slots),
         arrivals: std.arena.Arena.with_capacity<StateId, Arrival<A>>(slots),
         depth: std.arena.Arena.with_capacity<StateId, u32>(slots),
-        seen: std.Map.with_capacity<S, StateId>(slots),
+        seen: std.Map.with_capacity<StateKey<S>, StateId>(slots),
         queue: Vec.with_capacity<StateId>(slots),
         generated: 0,
         deepest: 0u32,
@@ -145,33 +173,78 @@ pub fn Space.trace<S, A: std.Clone, C>(g: Space<S, A, C>, id: StateId) -> Vec<A>
     steps
 }
 
+/// Adds `raw`, whose class `key` the index does not hold yet, as `arrival` at `depth`.
+priv fn Space.place<S: std.Eq + std.Hash, A, C>(mut g: Space<S, A, C>, move key: StateKey<S>, move raw: S, move arrival: Arrival<A>, depth: u32) -> StateId {
+    let id: StateId = g.states.alloc(raw)
+    let _a: StateId = g.arrivals.alloc(arrival)
+    let _d: StateId = g.depth.alloc(depth)
+    g.queue.push(id)
+    g.seen.insert(key, id)
+    id
+}
+
 /// The id of the class `key_opt` (or `raw` when unfolded) names, adding `raw` as `arrival` at
 /// `depth` only when the class is new (avoiding cloning `raw` on already-visited states).
 priv fn Space.intern<S: std.Clone + std.Eq + std.Hash, A, C>(mut g: Space<S, A, C>, move key_opt: Option<S>, move raw: S, move arrival: Arrival<A>, depth: u32) -> StateId {
     match (key_opt) {
-        Option.Some(k) => match (g.seen.get_cloned(k)) {
+        Option.Some(k) => match (seen_id(g.seen, k)) {
             Option.Some { value } => value,
-            Option.None => {
-                let id: StateId = g.states.alloc(raw);
-                let _a: StateId = g.arrivals.alloc(arrival);
-                let _d: StateId = g.depth.alloc(depth);
-                g.queue.push(id);
-                g.seen.insert(k, id);
-                id
-            },
+            Option.None => g.place(state_key(k), raw, arrival, depth),
         },
-        Option.None => match (g.seen.get_cloned(raw)) {
+        Option.None => match (seen_id(g.seen, raw)) {
             Option.Some { value } => value,
-            Option.None => {
-                let id: StateId = g.states.alloc(raw.clone()); // Both `states` arena and `seen` map own a copy of new state `raw`.
-                let _a: StateId = g.arrivals.alloc(arrival);
-                let _d: StateId = g.depth.alloc(depth);
-                g.queue.push(id);
-                g.seen.insert(raw, id);
-                id
-            },
+            Option.None => g.place(state_key(raw.clone()), raw, arrival, depth), // Both `states` arena and `seen` map own a copy of new state `raw`.
         },
     }
+}
+
+/// Interns every distinct initial state in `init`, in order. Answers whether `max_states` cut one off.
+priv fn Space.admit_roots<S: std.Clone + std.Eq + std.Hash, A, C>(mut g: Space<S, A, C>, move init: Vec<S>, max_states: Option<u64>) -> bool {
+    for raw in move init {
+        let key: StateKey<S> = state_key(raw)
+        if g.seen.contains(key) { continue }
+        if past(max_states, g.states.len()) { return true }
+        // The index and the arena each own the state.
+        let root: S = key.state.clone()
+        let _root: StateId = g.place(key, root, Arrival.Root, 0u32)
+    }
+    false
+}
+
+/// Records the transition `from -act-> to`, where `to` sits at depth `nd` or shallower.
+priv fn Space.link<S, A, C>(mut g: Space<S, A, C>, from: StateId, to: StateId, move act: A, nd: u32) {
+    g.generated = g.generated + 1u64
+    if nd > g.deepest { g.deepest = nd }
+    g.edges.push(SpaceEdge<A> { from, to, act })
+}
+
+/// Records the transition `from -act-> key`, admitting that state at depth `nd` when it is new.
+/// Answers its id, or `.None`, recording nothing, when it is new but `max_states` has no room for it.
+priv fn Space.admit<S: std.Clone + std.Eq + std.Hash, A: std.Clone, C>(mut g: Space<S, A, C>, from: StateId, move act: A, move key: StateKey<S>, nd: u32, max_states: Option<u64>) -> Option<StateId> {
+    let to: StateId = if g.seen.get_cloned(key) is .Some(known) {
+        known
+    } else if past(max_states, g.states.len()) {
+        return .None
+    } else {
+        // The index and the arena each own the state; the arrival tree and the edge list, the action.
+        let raw: S = key.state.clone()
+        g.place(key, raw, Arrival.Edge { from, act: act.clone() }, nd)
+    }
+    g.link(from, to, act, nd)
+    .Some(to)
+}
+
+/// The verdict of an exact walk that emptied its queue without a fault, by the bound that cut it
+/// short, if any. Marks `g` exhausted when none did.
+priv fn Space.close_walk<S, A, C>(mut g: Space<S, A, C>, hit_states: bool, hit_depth: bool) -> Proof<A> {
+    if hit_states {
+        return Proof.Bounded { states: g.states.len(), edges: g.generated, depth: g.deepest, reason: StopReason.MaxStates }
+    }
+    if hit_depth {
+        return Proof.Bounded { states: g.states.len(), edges: g.generated, depth: g.deepest, reason: StopReason.MaxDepth }
+    }
+    g.exhausted = true
+    Proof.Proved { stats: ProofStats.Graph { states: g.states.len(), edges: g.generated, depth: g.deepest, folded: g.folded, sccs: 0, fair: 0 } }
 }
 
 /// One exhaustive walk: the space it built and what it decided.
@@ -221,6 +294,36 @@ pub fn Spec.explore<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clo
 ) -> Space<S, A, C> needs { std.test.Asserts } {
     let found: Explored<S, A, C> = try_explore_spec<M, S, A, C>(s.model, s.mode, options);
     found.verdict.assert_proved();
+    found.space
+}
+
+/// `Spec.try_explore` with states expanded by up to `workers` tasks at once: `Tasks.width()` when
+/// `.None`, and never `.Some(0)`. Every `workers` gives the answer `Spec.try_explore` gives: the same
+/// `Space`, state ids, edges, verdict and shortest counterexample.
+///
+/// Tasks expand and check the states of one breadth-first layer; the calling task admits what they
+/// found in queue order. So the speedup grows with the cost of `Model.{actions, step, check}` and of
+/// hashing a state, and a model whose steps take a few nanoseconds walks faster sequentially. The
+/// model may also be asked about a few hundred states per worker past the one that stops the walk.
+/// Exact specs only: folded certification orders its checks state by state.
+pub fn Spec.try_explore_parallel<M: Model<S, A> + std.Shareable, S: std.Clone + std.Eq + std.Hash + std.Portable + std.Shareable, A: std.Clone + std.Portable>(
+    s: Spec<M, S, A, Exact<M, S>>,
+    options: ExploreOptions,
+    workers: Option<u64> = .None,
+) -> Explored<S, A, Exact<M, S>> needs { std.tasks.Tasks } {
+    let suite: str = resolve_trial_suite(options.name, "explore")
+    explore_parallel_in<M, S, A>(suite, s.model, options, workers ?? std.tasks.Tasks.width())
+}
+
+/// Fail-by-default shell over `Spec.try_explore_parallel`, as `Spec.explore` is over
+/// `Spec.try_explore`.
+pub fn Spec.explore_parallel<M: Model<S, A> + std.Shareable, S: std.Clone + std.Eq + std.Hash + std.Portable + std.Shareable, A: std.Clone + std.Portable>(
+    s: Spec<M, S, A, Exact<M, S>>,
+    options: ExploreOptions,
+    workers: Option<u64> = .None,
+) -> Space<S, A, Exact<M, S>> needs { std.tasks.Tasks, std.test.Asserts } {
+    let found: Explored<S, A, Exact<M, S>> = s.try_explore_parallel(options, workers)
+    found.verdict.assert_proved()
     found.space
 }
 
@@ -452,8 +555,8 @@ priv fn explore_folded_in<M: Model<S, A>, C: SymmetryMode<M, S>, S: std.Clone + 
         seen.insert(raw.clone(), qidx + 1u64);
         let key_opt: Option<S> = SymmetryMode.key(c, m, raw);
         let is_new_cls: bool = match key_opt {
-            Option.Some(k) => !g.seen.contains(k),
-            Option.None => !g.seen.contains(raw),
+            Option.Some(k) => seen_id(g.seen, k) is .None,
+            Option.None => seen_id(g.seen, raw) is .None,
         };
         let reid: i64 = if is_new_cls {
             let save_k: S = match key_opt {
@@ -573,7 +676,7 @@ priv fn explore_folded_in<M: Model<S, A>, C: SymmetryMode<M, S>, S: std.Clone + 
                     g.generated = g.generated + 1u64;
                     if !std.Eq.eq(vkey, v) { g.folded = g.folded + 1u64 }
                     if nd > g.deepest { g.deepest = nd }
-                    let was_new: bool = !g.seen.contains(vkey);
+                    let was_new: bool = seen_id(g.seen, vkey) is .None;
                     let edge_act: A = a.clone();
                     let kid: StateId = g.intern(vkey_opt, v, Arrival.Edge { from: state_id(reid.to_u64()), act: a }, nd);
                     g.edges.push(SpaceEdge<A> { from: state_id(reid.to_u64()), to: kid, act: edge_act });
@@ -605,7 +708,7 @@ priv fn explore_folded_in<M: Model<S, A>, C: SymmetryMode<M, S>, S: std.Clone + 
                     Option.Some(k) => k,
                     Option.None => cur,
                 };
-                match g.seen.get_cloned(ckey) {
+                match seen_id(g.seen, ckey) {
                     Option.Some(eid) => {
                         let ei: u64 = eid.index();
                         if ei < rep_sig_done.len() && rep_sig_done[ei] {
@@ -684,30 +787,11 @@ priv fn explore_in<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clon
     if init.len() == 0u64 {
         return Explored { space: g, verdict: init_none_violated<A>(name) }
     }
-    let hit_states: bool = false;
-    init.reverse();
-    while init.len() > 0 {
-        let raw: S = try { init.pop()? } catch { NotFound {} => break };
-        if g.seen.contains(raw) { continue }
-        if past(cfg.max_states, g.states.len()) {
-            hit_states = true;
-            break
-        }
-        let _root: StateId = g.intern(Option<S>.None, raw, Arrival.Root, 0u32);
-    }
+    let hit_states: bool = g.admit_roots(init, cfg.max_states);
     let out: Vec<A> = [];
     let trunc: bool = false;
     let verdict: Proof<A> = loop (head: u64 = 0) {
-        if head >= g.queue.len() {
-            if hit_states {
-                break Proof.Bounded { states: g.states.len(), edges: g.generated, depth: g.deepest, reason: StopReason.MaxStates }
-            } else if trunc {
-                break Proof.Bounded { states: g.states.len(), edges: g.generated, depth: g.deepest, reason: StopReason.MaxDepth }
-            } else {
-                g.exhausted = true;
-                break Proof.Proved { stats: ProofStats.Graph { states: g.states.len(), edges: g.generated, depth: g.deepest, folded: g.folded, sccs: 0, fair: 0 } }
-            }
-        };
+        if head >= g.queue.len() { break g.close_walk(hit_states, trunc) };
         let id: StateId = g.queue[head];
         let s: S = g.states.at(id);
         let d: u32 = g.depth.at(id);
@@ -735,21 +819,10 @@ priv fn explore_in<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clon
                 match (Model.step(m, s, a)) {
                     Option.Some(raw) => {
                         legal = legal + 1;
-                        let nd: u32 = d + 1u32;
-                        if g.seen.get_cloned(raw) is Option.Some { value: kid } {
-                            g.generated = g.generated + 1;
-                            if nd > g.deepest { g.deepest = nd };
-                            g.edges.push(SpaceEdge<A> { from: id, to: kid, act: a });
-                        } else if past(cfg.max_states, g.states.len()) {
+                        if g.admit(id, a, state_key(raw), d + 1u32, cfg.max_states) is .None {
                             hit_states = true;
                             break
-                        } else {
-                            g.generated = g.generated + 1;
-                            if nd > g.deepest { g.deepest = nd };
-                            let edge_act: A = a.clone();
-                            let kid: StateId = g.intern(Option<S>.None, raw, Arrival.Edge { from: id, act: a }, nd);
-                            g.edges.push(SpaceEdge<A> { from: id, to: kid, act: edge_act });
-                        };
+                        }
                     },
                     Option.None => (),
                 }
@@ -760,5 +833,164 @@ priv fn explore_in<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clon
         };
         continue(head + 1)
     };
+    Explored { space: g, verdict }
+}
+/// States one task expands per claim.
+priv const EXPAND_CHUNK: u64 = 64u64
+
+/// Chunks expanded per worker between merges. Bounds the successors held unmerged and the states
+/// expanded past the one that stops the walk, and lets later chunks see what earlier rounds admitted.
+priv const EXPAND_ROUND: u64 = 4u64
+
+/// Where a transition leads: a state admitted before its round began, or an entry of its chunk's
+/// `found`.
+@derive(Copy)
+priv enum MoveTarget {
+    Seen(StateId),
+    Found(u64),
+}
+
+/// One legal transition a task found.
+@derive(Copy)
+priv struct Move<A> {
+    priv from: StateId,
+    priv act: A,
+    priv target: MoveTarget,
+}
+
+/// Why a state stops the walk.
+priv enum WalkFault {
+    Broken { at: StateId, id: FailureId },
+    Deadlock { at: StateId },
+}
+
+/// The transitions out of one chunk of states, in state and action order, up to its first fault.
+priv struct Expansion<S, A> {
+    priv moves: Vec<Move<A>>,
+    /// The distinct states `moves` leads to that no earlier round admitted, in the order it does.
+    priv found: Map<StateKey<S>, ()>,
+    priv fault: Option<WalkFault>,
+}
+
+/// Checks each state in `ids` in order and, when `expand`, lists its legal transitions. Stops at the
+/// first fault, because no walk goes past one.
+priv fn expand_chunk<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(
+    m: M,
+    states: std.arena.Arena<StateId, S>,
+    seen: std.Map<StateKey<S>, StateId>,
+    ids: [StateId],
+    expand: bool,
+    deadlock: bool,
+) -> Expansion<S, A> {
+    let moves: Vec<Move<A>> = []
+    let found: Map<StateKey<S>, ()> = Map.new()
+    let broken: Vec<FailureId> = []
+    let acts: Vec<A> = []
+    for from in ids {
+        let s: S = states.at(from)
+        broken.clear()
+        Model.check(m, s, mut broken)
+        if broken.len() > 0u64 {
+            return Expansion { moves, found, fault: .Some(.Broken { at: from, id: broken[0].clone() }) }
+        }
+        let stuck: bool = if expand {
+            let before: u64 = moves.len()
+            acts.clear()
+            Model.actions(m, s, mut acts)
+            for i in 0u64..acts.len() {
+                if Model.step(m, s, acts[i]) is .Some(raw) {
+                    let key: StateKey<S> = state_key(raw)
+                    let target: MoveTarget = match seen.get_cloned(key) {
+                        .Some(to) => .Seen(to),
+                        .None => .Found(found.ensure(key, ())),
+                    }
+                    moves.push(Move { from, act: acts[i].clone(), target })
+                }
+            }
+            moves.len() == before
+        } else {
+            deadlock && !has_legal_action<M, S, A>(m, s, mut acts)
+        }
+        if deadlock && stuck { return Expansion { moves, found, fault: .Some(.Deadlock { at: from }) } }
+    }
+    Expansion { moves, found, fault: .None }
+}
+
+/// Expands `ids` in chunks across `workers` tasks, answering the chunks in `ids` order.
+priv fn expand_round<M: Model<S, A> + std.Shareable, S: std.Clone + std.Eq + std.Hash + std.Portable + std.Shareable, A: std.Clone + std.Portable>(
+    m: M,
+    states: std.arena.Arena<StateId, S>,
+    seen: std.Map<StateKey<S>, StateId>,
+    ids: [StateId],
+    expand: bool,
+    deadlock: bool,
+    workers: u64,
+) -> Vec<Expansion<S, A>> needs { std.tasks.Tasks } {
+    let chunks: u64 = (ids.len() + EXPAND_CHUNK - 1u64) / EXPAND_CHUNK
+    std.tasks.for_n_bounded(chunks, workers) { i =>
+        let lo: u64 = i * EXPAND_CHUNK
+        let hi: u64 = std.num.min<u64>(lo + EXPAND_CHUNK, ids.len())
+        expand_chunk<M, S, A>(m, states, seen, ids[lo..hi], expand, deadlock)
+    }
+}
+
+/// `explore_in` with the pure half of the walk run in parallel. A state's checks and transitions
+/// depend on nothing but the state, so each round computes them for a run of queued states and then
+/// replays `explore_in`'s admissions over them in queue order. Rounds never cross a layer, so one
+/// depth and one `max_depth` answer hold for a whole round.
+priv fn explore_parallel_in<M: Model<S, A> + std.Shareable, S: std.Clone + std.Eq + std.Hash + std.Portable + std.Shareable, A: std.Clone + std.Portable>(
+    name: str,
+    m: M,
+    cfg: ExploreOptions,
+    workers: u64,
+) -> Explored<S, A, Exact<M, S>> needs { std.tasks.Tasks } requires workers > 0u64 {
+    let g: Space<S, A, Exact<M, S>> = Space.new<S, A, Exact<M, S>>(1024, exact<M, S>())
+    let init: Vec<S> = []
+    Model.init(m, mut init)
+    if init.len() == 0u64 {
+        return Explored { space: g, verdict: init_none_violated<A>(name) }
+    }
+    let hit_states: bool = g.admit_roots(init, cfg.max_states)
+    let hit_depth: bool = false
+    let head: u64 = 0u64
+    while head < g.queue.len() {
+        let layer_end: u64 = g.queue.len()
+        let d: u32 = g.depth.at(g.queue[head])
+        let at_bound: bool = past(cfg.max_depth, d.to_u64())
+        if at_bound { hit_depth = true }
+        while head < layer_end {
+            let end: u64 = head + std.num.min<u64>(workers.saturating_mul(EXPAND_CHUNK * EXPAND_ROUND), layer_end - head)
+            let chunks: Vec<Expansion<S, A>> = expand_round<M, S, A>(m, g.states, g.seen, g.queue[head..end], !at_bound && !hit_states, cfg.deadlock, workers)
+            for chunk in move chunks {
+                let found: Vec<(StateKey<S>, ())> = Map.into_entries(move chunk.found)
+                found.reverse()
+                // The id of every `found` entry a move has reached so far.
+                let ids: Vec<StateId> = []
+                for step in move chunk.moves {
+                    if hit_states { break }
+                    match step.target {
+                        .Seen(to) => g.link(step.from, to, step.act, d + 1u32),
+                        .Found(i) if i < ids.len() => g.link(step.from, ids[i], step.act, d + 1u32),
+                        .Found(_) => {
+                            let (key, _) = found.pop() catch {
+                                NotFound {} => return Explored { space: g, verdict: Proof.Unknown { reason: UnknownReason.Internal, detail: "${name}: a chunk lost a state it found" } }
+                            }
+                            match g.admit(step.from, step.act, key, d + 1u32, cfg.max_states) {
+                                .Some(to) => ids.push(to),
+                                .None => { hit_states = true },
+                            }
+                        },
+                    }
+                }
+                match chunk.fault {
+                    .Some(.Broken { at, id }) => return Explored { space: g, verdict: safety_violated(name, id, d.to_u64(), space_witness<M, S, A, Exact<M, S>>(m, g, at)) },
+                    .Some(.Deadlock { at }) => return Explored { space: g, verdict: deadlock_violated(name, d.to_u64(), space_witness<M, S, A, Exact<M, S>>(m, g, at)) },
+                    .None => (),
+                }
+            }
+            head = end
+        }
+    }
+    let verdict: Proof<A> = g.close_walk(hit_states, hit_depth)
     Explored { space: g, verdict }
 }

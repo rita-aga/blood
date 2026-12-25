@@ -1,0 +1,184 @@
+namespace verify
+
+/// The step of the graph below: `s` leads to `s * FANOUT + i`, so layers grow by `FANOUT` until they
+/// cover every state, and most states are reached from several chunks of one layer at once.
+priv const FANOUT: u64 = 6u64
+
+/// A state owning heap storage, so walks move and borrow more than plain words across tasks.
+@derive(Eq, Hash)
+priv struct GridState {
+    priv at: u64,
+    priv digits: Vec<u64>,
+}
+
+priv fn GridState.of(at: u64) -> GridState { GridState { at, digits: [at % 7u64, at % 11u64, at % 13u64] } }
+
+@derive(Copy, Eq, Show)
+priv enum GridAct { Jump(u64) }
+
+/// Every `n`-state graph the parity tests walk. A state whose scrambled number divides by `bad`
+/// breaks an invariant named after it, and one whose number divides by `stuck` has no action, so
+/// each layer holds many different faults and only the first in queue order is the right answer.
+@derive(Copy)
+priv struct GridModel {
+    priv n: u64,
+    priv roots: u64 = 1u64,
+    priv bad: Option<u64> = .None,
+    priv stuck: Option<u64> = .None,
+}
+
+priv fn GridModel.hits(_m: GridModel, at: u64, every: Option<u64>) -> bool {
+    match every {
+        .Some(k) => at > 0u64 && (at * 7919u64 + 3u64) % k == 0u64,
+        .None => false,
+    }
+}
+
+impl verify.Model<GridState, GridAct> for GridModel {
+    fn init(m: GridModel, mut out: Vec<GridState>) {
+        // Each root twice: a walk admits distinct roots only.
+        for i in 0u64..m.roots * 2u64 { out.push(GridState.of(i / 2u64)) }
+    }
+    fn actions(_m: GridModel, _s: GridState, mut out: Vec<GridAct>) {
+        for i in 0u64..FANOUT { out.push(.Jump(i)) }
+    }
+    fn step(m: GridModel, s: GridState, a: GridAct) -> Option<GridState> {
+        let .Jump(i) = a
+        if m.hits(s.at, m.stuck) || (s.at / 4u64 + i) % 7u64 == 6u64 { return .None }
+        .Some(GridState.of((s.at * FANOUT + i + 1u64) % m.n))
+    }
+    fn check(m: GridModel, s: GridState, mut broken: Vec<FailureId>) {
+        if m.hits(s.at, m.bad) {
+            broken.push(FailureId.invariant("grid", .Custom("first at ${s.at}")))
+            broken.push(FailureId.invariant("grid", .Custom("second at ${s.at}")))
+        }
+    }
+}
+
+priv fn arrival_text(a: Arrival<GridAct>) -> str {
+    match a {
+        .Root => "root",
+        .Edge { from, act } => "${from.index()} ${act}",
+    }
+}
+
+/// Every field of the verdicts an exact walk can give, as one line.
+priv fn verdict_text(p: Proof<GridAct>) -> str {
+    match p {
+        .Proved { stats: .Graph { states, edges, depth, folded, sccs, fair } } => "proved ${states} ${edges} ${depth} ${folded} ${sccs} ${fair}",
+        .Bounded { states, edges, depth, reason } => "bounded ${states} ${edges} ${depth} ${stop_name(reason)}",
+        .Violated { id, detail, witness: .Trace { steps, .. }, secondary } => "violated ${id.text()} | ${detail} | ${steps} | ${secondary.len()}",
+        _ => "a verdict no exact walk gives",
+    }
+}
+
+/// The first difference between two walks, or `"same"`.
+priv fn walk_diff(a: Explored<GridState, GridAct, Exact<GridModel, GridState>>, b: Explored<GridState, GridAct, Exact<GridModel, GridState>>) -> str {
+    let (va, vb) = (verdict_text(a.verdict), verdict_text(b.verdict))
+    if va != vb { return "verdict: ${va} / ${vb}" }
+    let (x, y) = (a.space.states_len(), b.space.states_len())
+    if x != y { return "states: ${x} / ${y}" }
+    if a.space.generated_edges() != b.space.generated_edges() || a.space.edges.len() != b.space.edges.len() { return "edge count" }
+    if a.space.deepest != b.space.deepest || a.space.is_exhausted() != b.space.is_exhausted() { return "deepest or exhausted" }
+    if a.space.queue != b.space.queue { return "queue" }
+    for i in 0u64..x {
+        let id = state_id(i)
+        if a.space.states.at_view(id) != b.space.states.at_view(id) { return "state ${i}" }
+        if a.space.depth.at(id) != b.space.depth.at(id) { return "depth of ${i}" }
+        let (pa, pb) = (arrival_text(a.space.arrivals.at(id)), arrival_text(b.space.arrivals.at(id)))
+        if pa != pb { return "arrival of ${i}: ${pa} / ${pb}" }
+        if seen_id(b.space.seen, b.space.states.at_view(id)) != .Some(id) { return "index of ${i}" }
+    }
+    for i in 0u64..a.space.edges.len() {
+        let (ea, eb) = (a.space.edges[i], b.space.edges[i])
+        if ea.from != eb.from || ea.to != eb.to || ea.act != eb.act { return "edge ${i}" }
+    }
+    "same"
+}
+
+/// Asserts that 1, 4, 8 and unlimited workers build what the sequential walk builds, and answers its verdict.
+priv fn same_walks(m: GridModel, options: ExploreOptions) -> str needs { std.tasks.Tasks, std.test.Asserts } {
+    let sp = verify.spec<GridModel, GridState, GridAct>(m)
+    let want = sp.try_explore(options)
+    for workers in [1u64, 4u64, 8u64, std.u64.MAX] {
+        let got = sp.try_explore_parallel(options, .Some(workers))
+        std.test.assert_eq("${workers} workers, max_states ${options.max_states}, max_depth ${options.max_depth}", walk_diff(want, got), "same")
+    }
+    verdict_text(want.verdict)
+}
+
+test "a parallel walk builds the sequential space, id for id and edge for edge" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // The last layers hold over 4,000 states, more than one round even for 8 workers.
+        assert same_walks(GridModel { n: 6_000u64 }, deadlock: true).starts_with("proved 6000 ")
+        assert same_walks(GridModel { n: 2_000u64, roots: 700u64 }, .{}).starts_with("proved 2000 ")
+        assert same_walks(GridModel { n: 1u64 }, .{}).starts_with("proved 1 ")
+    }
+}
+
+test "a parallel walk reports the first violation of the shallowest layer, by the same shortest trace" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for every in [3u64, 40u64, 211u64, 997u64, 1_999u64] {
+            assert same_walks(GridModel { n: 6_000u64, bad: .Some(every) }, .{}).starts_with("violated explore grid custom:first at ")
+        }
+    }
+}
+
+test "a parallel walk reports the first deadlock, and whichever of a deadlock and a violation comes first" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for every in [3u64, 40u64, 211u64, 997u64, 1_999u64] {
+            assert same_walks(GridModel { n: 6_000u64, stuck: .Some(every) }, deadlock: true).starts_with("violated explore state deadlock")
+            assert same_walks(GridModel { n: 6_000u64, stuck: .Some(every) }, .{}).starts_with("proved ")
+            let _ = same_walks(GridModel { n: 6_000u64, stuck: .Some(every), bad: .Some(every + 2u64) }, deadlock: true)
+        }
+    }
+}
+
+test "a parallel walk stops at max_states on the same state and edge" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for cap in [0u64, 1u64, 2u64, 7u64, 63u64, 64u64, 65u64, 1_000u64, 1_999u64] {
+            assert same_walks(GridModel { n: 2_000u64 }, max_states: .Some(cap)).ends_with(" max states")
+            // Admitted states are still checked once the bound is hit.
+            let _ = same_walks(GridModel { n: 2_000u64, bad: .Some(211u64), stuck: .Some(97u64) }, max_states: .Some(cap), deadlock: true)
+        }
+        assert same_walks(GridModel { n: 2_000u64 }, max_states: .Some(2_000u64)).starts_with("proved ")
+        assert same_walks(GridModel { n: 2_000u64, roots: 700u64 }, max_states: .Some(300u64)).starts_with("bounded 300 0 0 ")
+    }
+}
+
+test "a parallel walk stops at max_depth on the same layer" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for bound in 0u64..5u64 {
+            assert same_walks(GridModel { n: 6_000u64 }, max_depth: .Some(bound), deadlock: true).ends_with(" max depth")
+            let _ = same_walks(GridModel { n: 6_000u64, stuck: .Some(40u64) }, max_depth: .Some(bound), deadlock: true)
+            let _ = same_walks(GridModel { n: 6_000u64, bad: .Some(40u64) }, max_states: .Some(500u64), max_depth: .Some(bound))
+        }
+        assert same_walks(GridModel { n: 6_000u64 }, max_depth: .Some(100u64)).starts_with("proved ")
+    }
+}
+
+@derive(Copy)
+priv struct RootlessModel {}
+
+impl verify.Model<u64, u64> for RootlessModel {
+    fn init(_m: RootlessModel, mut _out: Vec<u64>) {}
+    fn actions(_m: RootlessModel, _s: u64, mut _out: Vec<u64>) {}
+    fn step(_m: RootlessModel, _s: u64, _a: u64) -> Option<u64> { .None }
+}
+
+test "a parallel walk refuses a model with no initial state" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let found = verify.spec<RootlessModel, u64, u64>(RootlessModel {}).try_explore_parallel(.{})
+        assert found.verdict is .Violated { id, .. } && id.kind == .InitNone
+    }
+}
+
+test "explore_parallel returns the proved space, on the pool's width or one deterministic carrier" {
+    let sp = verify.spec<GridModel, GridState, GridAct>(GridModel { n: 500u64 })
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert sp.explore_parallel(.{ deadlock: true }).states_len() == 500u64
+    }
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        assert sp.explore_parallel(.{ deadlock: true }, .Some(4u64)).is_exhausted()
+    }
+}

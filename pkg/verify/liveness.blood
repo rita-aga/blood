@@ -104,8 +104,8 @@ priv fn csr_of<M: Model<S, A>, C: SymmetryMode<M, S>, S: std.Clone + std.Eq + st
     Model.init(m, mut inits)
     for r in 0..inits.len() {
         let hit: Option<StateId> = match (SymmetryMode.key(c, m, inits[r])) {
-            .Some(k) => g.seen.get_cloned(k),
-            .None => g.seen.get_cloned(inits[r]),
+            .Some(k) => seen_id(g.seen, k),
+            .None => seen_id(g.seen, inits[r]),
         }
         let .Some(w) = hit else { return .None }
         let wi: u64 = w.raw.to_u64()
@@ -130,7 +130,7 @@ priv fn csr_of<M: Model<S, A>, C: SymmetryMode<M, S>, S: std.Clone + std.Eq + st
         while offered.len() > 0 {
             let a: A = try { offered.pop()? } catch { NotFound {} => break }
             if Model.step(m, s, a) is .Some(value) {
-                match (g.seen.get_cloned(SymmetryMode.key(c, m, value) ?? value)) {
+                match (seen_id(g.seen, SymmetryMode.key(c, m, value) ?? value)) {
                     .Some(w) => {
                         dst.push(w)
                         acts.push(a)

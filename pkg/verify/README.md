@@ -66,7 +66,7 @@ are empty.
 
 | File | Public API | Notes |
 | --- | --- | --- |
-| `space.blood` | `Spec.explore`, `Spec.try_explore`, `ExploreOptions`, `Space<S, A, C>`, `Explored<S, A, C>`, `StateId`, `Arrival<A>` | Breadth-first exploration over `Arena<StateId, S>` + `Map`. `Space` exposes `states_len`, `get_cloned`, `generated_edges`, `is_exhausted`, and `trace`. Folded mode (`spec.fold()`) certifies concrete safety, deadlocks, `canonical` idempotence, and 1-step canonical-successor multiset equivalence up to `max_states` / `max_depth` (returning `Bounded { reason: StopReason.MaxStates | MaxDepth, .. }` if hit) and the internal `SYM_CONCRETE_LIMIT = 32,768` concrete-state cap (returning `Unknown(.BudgetExceeded)` if hit). |
+| `space.blood` | `Spec.explore`, `Spec.try_explore`, `Spec.explore_parallel`, `Spec.try_explore_parallel`, `ExploreOptions`, `Space<S, A, C>`, `Explored<S, A, C>`, `StateId`, `Arrival<A>` | Breadth-first exploration over `Arena<StateId, S>` + `Map`. `Space` exposes `states_len`, `get_cloned`, `generated_edges`, `is_exhausted`, and `trace`. Folded mode (`spec.fold()`) certifies concrete safety, deadlocks, `canonical` idempotence, and 1-step canonical-successor multiset equivalence up to `max_states` / `max_depth` (returning `Bounded { reason: StopReason.MaxStates | MaxDepth, .. }` if hit) and the internal `SYM_CONCRETE_LIMIT = 32,768` concrete-state cap (returning `Unknown(.BudgetExceeded)` if hit). See [Parallel exploration](#parallel-exploration) for the `_parallel` walks. |
 | `liveness.blood` | `Spec.liveness`, `Spec.try_liveness`, `Spec.liveness_of`, `Spec.try_liveness_of`, `LivenessOptions`, `Temporal<S, A, P, K>`, `Property<P>`, `Fairness<K>` | Decides temporal properties under fairness; see [Liveness semantics](#liveness-semantics) below. |
 | `conform.blood` | `Spec.conform`, `Spec.try_conform`, `Spec.refine`, `Spec.try_refine`, `Spec.refine_out`, `Spec.try_refine_out`, `ConformOptions`, `RefineOptions`, `Sut<S, A>`, `Refused`, `Snapshot<Snap>` | Exact-only conformance replay and refinement; see [Conformance and refinement](#conformance-and-refinement) below. |
 | `linear.blood` | `Spec.linearizable`, `Spec.try_linearizable`, `LinearOptions`, `Call<A>` (`Call.completed`, `Call.indeterminate`) | Wing–Gong search with Lowe's memo over coupled key components, enforcing real-time and per-client program order (including tied timestamps). Indeterminate calls have `return_t: .None` (`:info`). Malformed calls (`return_t < invoke_t`) yield `Violated` (`HistoryMalformed`). Set `LinearOptions.replay` to strictly replay a saved `bt1_` witness. |
@@ -78,6 +78,13 @@ are empty.
 | `break_gate.blood` | `breaks`, `all_break`, `BreakOptions`, `BreakVerdict` (`render`), `SurvivedKind` | Fail-first mutation gate. Any non-`Violated` verdict (`Proved`, `Bounded`, `Sampled`, `Unknown`) reports `Survived`. `BreakOptions { op, kind }` pins the expected `FailureId`. |
 | `assert.blood` | `Proof.assert_ok`, `Proof.assert_proved`, `Proof.assert_violated`, `BreakVerdict.assert_caught`, `assert_all_break`, `ReachTracker.assert_all` | Consolidated test assertions delegating to `std.test.fail_msg` (`needs { std.test.Asserts }`). `assert_ok` accepts `Proved` or `Sampled`. |
 | `statechart.blood`, `mermaid.blood`, `trace.blood` | `@derive(verify.Statechart)`, `Statechart`, `ChartMark`, `ChartNode`, `StatechartAttrs`, `render_enum_statechart`, `Spec.render_statechart`, `Spec.replay_trace`, `Spec.format_proof`, `Spec.format_tape`, `ReplayTrace` | Projects enums/phase structs onto Mermaid `stateDiagram-v2` diagrams (`Statechart.chart_detail` defaults to `""`) and formats step-by-step graph and `bt1_` traces. Unreachable nodes are annotated only on `Proved` exact spaces; folded spaces are marked `representative-only`. |
+
+### Parallel exploration
+
+- `Spec.{try_,}explore_parallel(options, workers)` spread the walk over `needs { std.tasks.Tasks }`; the caller provides `std.tasks.PoolTasks`, so `verify` itself keeps `caps: []`. `workers` defaults to `Tasks.width()`.
+- Every worker count returns what `Spec.try_explore` returns: the same verdict, shortest counterexample, `StateId`s, edges, and counts, including at `max_states` and `max_depth`.
+- Tasks run `actions`, `step`, and `check` and hash the states of one breadth-first layer; one task admits what they found, in order. A walk gains most when those calls dominate, and a model whose steps take a few nanoseconds is faster with `try_explore`.
+- Exact-only (`Exact<M, S>`), with `M: std.Shareable`, `S: std.Portable + std.Shareable`, and `A: std.Portable`. After a violation, `max_states`, or a deadlock, a few hundred more states per worker may have been stepped and checked; their results are dropped.
 
 ### Liveness semantics
 
@@ -115,6 +122,11 @@ sp.refine_out(
     { i: ImplState => i.to_model() },
     { s: MyState, a: MyAct, code: MySut => code.last_out == expected(s, a) },
 )
+
+// The same walk on every core, for models with many states:
+provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    let _ = sp.explore_parallel(.{ name: "my_proto", deadlock: true })
+}
 
 // Symmetry folding:
 let folded = sp.fold().try_explore(.{ name: "my_proto_folded", deadlock: true })
